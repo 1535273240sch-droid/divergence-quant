@@ -124,6 +124,8 @@ def _pyinstaller_args(root: Path, version_file: Path) -> list[str]:
         "--collect-all=dquant",
         "--collect-all=websockets",
         "--collect-all=numpy",
+        "--collect-submodules=opentelemetry",
+        "--copy-metadata=opentelemetry-api",
         "--collect-data=tzdata",
         f"--add-data={root / 'web' / 'ice-console'}{os.pathsep}web/ice-console",
         f"--add-data={root / 'config'}{os.pathsep}config",
