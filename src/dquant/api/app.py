@@ -21,6 +21,7 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.staticfiles import StaticFiles
 
+from dquant import __version__
 from dquant.api.errors import (
     APIException,
     api_exception_handler,
@@ -60,7 +61,7 @@ def create_app() -> FastAPI:
     """创建并配置 FastAPI 应用实例。"""
     app = FastAPI(
         title="DivergenceQuant API",
-        version="0.1.0",
+        version=__version__,
         description="DivergenceQuant 核心量化服务接口，支持半自动确认下单、风控熔断与实时广播",
         docs_url="/docs",
         redoc_url="/redoc",

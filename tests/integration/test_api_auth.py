@@ -13,6 +13,7 @@
 import pytest
 from starlette.testclient import TestClient
 
+from dquant import __version__
 from dquant.api.app import create_app
 from dquant.api.auth import brute_force_protector, compute_totp
 from dquant.api.config import load_api_settings
@@ -33,7 +34,7 @@ def test_health_probe(client: TestClient) -> None:
     assert res.status_code == 200
     data = res.json()
     assert data["status"] == "ok"
-    assert data["version"] == "0.1.0"
+    assert data["version"] == __version__
     assert "uptime_seconds" in data
 
 

@@ -1,6 +1,7 @@
 # DivergenceQuant
 
-[![Tests](https://img.shields.io/badge/Python_Tests-473_Passed_(100%25)-00F5A0.svg)](https://github.com/1535273240sch-droid/divergence-quant)
+[![Tests](https://img.shields.io/badge/Python_Tests-485_Passed_(100%25)-00F5A0.svg)](https://github.com/1535273240sch-droid/divergence-quant)
+[![Version](https://img.shields.io/badge/Version-v1.2.0-00F5A0.svg)](https://github.com/1535273240sch-droid/divergence-quant/releases)
 [![Web](https://img.shields.io/badge/Web-Static_Console-00F5A0.svg)](https://github.com/1535273240sch-droid/divergence-quant/tree/main/web/ice-console)
 [![Trading Mode](https://img.shields.io/badge/Trading_Mode-OKX_Demo_Only-FFB800.svg)](https://github.com/1535273240sch-droid/divergence-quant)
 [![License](https://img.shields.io/badge/License-Proprietary-CBD5E1.svg)](https://github.com/1535273240sch-droid/divergence-quant)
@@ -9,7 +10,7 @@ DivergenceQuant 是面向 OKX USDT 永续合约的高性能多币种量化交易
 
 核心设计基于 **MACD 柱段背离检测**、**SMA200/EMA200 双轨趋势防抖分类**、**多因子动态选币**、**全事件驱动多币种回测内核**、**AI 协同多重避雷审阅** 以及 **三权分立安全交易执行与自动对账**。
 
-> **当前系统版本**: `v0.4.0-alpha` (OKX 模拟盘真实开仓、多周期全量历史回测、ATR最优参数扫描与黑金控制台整合版)  
+> **当前系统版本**: `v1.2.0` (极致纯黑毛玻璃 60fps 控制台重塑 + 回测防前视/槽位仿真、风控实盘接线与保护单先挂后撤安全升级版)  
 > **运行模式**: **OKX 模拟盘模式优先（严格禁止未经审核连接实盘）**  
 > **详细版本说明**: 详见 [更新说明.md](./更新说明.md) 与 [未完成事项.md](./未完成事项.md)
 
@@ -78,7 +79,7 @@ scripts/                自动化运维与辅助工具
   ├── backup.sh         AES-256-CBC 强加密全量备份
   └── restore.sh        签名校验与安全恢复演练脚本
 
-tests/                  自动化 Python 测试套件 (473 项通过)
+tests/                  自动化 Python 测试套件 (485 项通过)
 协作/                   各模块 HANDOFF 交付文档与验收记录 (M00～M13)
 ```
 
@@ -92,7 +93,7 @@ tests/                  自动化 Python 测试套件 (473 项通过)
 
 ### 2. 执行自动化测试
 ```bash
-# 执行全部 Python 单元与集成测试 (当前基线 473 项)
+# 执行全部 Python 单元与集成测试 (当前基线 485 项)
 pytest -q
 
 # 执行代码风格与规范检查

@@ -6,6 +6,7 @@ import time
 
 from fastapi import APIRouter
 
+from dquant import __version__
 from dquant.api import live_data
 from dquant.api.auth import OptionalUser
 from dquant.api.schemas import HealthResponse
@@ -20,7 +21,7 @@ async def health_check() -> HealthResponse:
     now = time.time()
     return HealthResponse(
         status="ok",
-        version="0.1.0",
+        version=__version__,
         mode="demo",
         uptime_seconds=round(now - _start_time, 2),
         timestamp=int(now * 1000),

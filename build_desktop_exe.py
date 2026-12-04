@@ -8,7 +8,7 @@
 5. 输出带版本号的便携 ZIP 与 SHA256。
 
 用法：
-    python build_desktop_exe.py --version 1.1.0
+    python build_desktop_exe.py --version 1.2.0
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "DivergenceQuant"
-DEFAULT_VERSION = "1.1.0"
+DEFAULT_VERSION = "1.2.0"
 
 
 def _run(cmd: list[str], *, cwd: Path | None = None) -> None:
