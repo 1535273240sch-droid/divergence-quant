@@ -43,7 +43,7 @@ jobs:
           if ($env:GITHUB_REF -like 'refs/tags/v*') {
             $version = $env:GITHUB_REF.Substring(11)
           } else {
-            $version = '1.2.0'
+            $version = '1.2.1'
           }
           "version=$version" >> $env:GITHUB_OUTPUT
           Write-Output "Build version: $version"

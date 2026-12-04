@@ -5,7 +5,7 @@
 #define MyAppExeName "DivergenceQuant.exe"
 #define MyAppPublisher "DivergenceQuant"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.2.0"
+  #define MyAppVersion "1.2.1"
 #endif
 #define RepoRoot AddBackslash(SourcePath) + ".."
 

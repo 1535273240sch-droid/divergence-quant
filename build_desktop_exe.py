@@ -8,7 +8,7 @@
 5. 输出带版本号的便携 ZIP 与 SHA256。
 
 用法：
-    python build_desktop_exe.py --version 1.2.0
+    python build_desktop_exe.py --version 1.2.1
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "DivergenceQuant"
-DEFAULT_VERSION = "1.2.0"
+DEFAULT_VERSION = "1.2.1"
 
 
 def _run(cmd: list[str], *, cwd: Path | None = None) -> None:
@@ -100,9 +100,12 @@ def _pyinstaller_args(root: Path, version_file: Path) -> list[str]:
         "websockets",
         "websockets.legacy",
         "websockets.legacy.server",
-        "dquant.strategies.s1_trend_pullback",
-        "dquant.strategies.s2_oscillation_reversal",
-        "dquant.strategies.s3_counter_trend_divergence",
+        "numpy._core._exceptions",
+        "tzdata",
+        "dquant.strategies.s1",
+        "dquant.strategies.s2",
+        "dquant.strategies.s3",
+        "dquant.strategies.mhd",
         "PySide6.QtWebEngineWidgets",
         "PySide6.QtWebEngineCore",
     ]
@@ -120,6 +123,8 @@ def _pyinstaller_args(root: Path, version_file: Path) -> list[str]:
         "--paths=src",
         "--collect-all=dquant",
         "--collect-all=websockets",
+        "--collect-all=numpy",
+        "--collect-data=tzdata",
         f"--add-data={root / 'web' / 'ice-console'}{os.pathsep}web/ice-console",
         f"--add-data={root / 'config'}{os.pathsep}config",
         f"--add-data={root / 'assets'}{os.pathsep}assets",
