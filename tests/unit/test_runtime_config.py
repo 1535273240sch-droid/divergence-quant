@@ -1,3 +1,4 @@
+import os
 from decimal import Decimal
 
 import pytest
@@ -19,7 +20,8 @@ def test_runtime_config_round_trip_and_revision(tmp_path) -> None:
     assert config.revision() != 0
     snapshot = config.snapshot()
     assert snapshot["strategies"]["MHD"]["position_pct"] == 0.4
-    assert path.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
 
 
 def test_mhd_strategy_validates_position_params() -> None:

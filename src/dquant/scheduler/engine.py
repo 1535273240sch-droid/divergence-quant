@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -43,7 +44,13 @@ from dquant.contracts import (
     PositionSide,
     Ticker,
 )
-from dquant.contracts.types import CandleBar, InstrumentState, InstrumentType, SignalAction
+from dquant.contracts.types import (
+    CandleBar,
+    DivergenceKind,
+    InstrumentState,
+    InstrumentType,
+    SignalAction,
+)
 from dquant.core.divergence import detect_divergences
 from dquant.core.indicators import atr as atr_series
 from dquant.core.indicators import sma as sma_series
@@ -60,7 +67,7 @@ from dquant.execution.ports import BalanceSnapshot, OrderRequest, ProtectionRequ
 from dquant.execution.reconcile import Reconciler
 from dquant.execution.state import build_client_order_id
 from dquant.risk.killswitch import KillSwitch
-from dquant.risk.manager import MarketRiskContext, RiskManager, RiskRequest
+from dquant.risk.manager import MarketRiskContext, RiskConfig, RiskManager, RiskRequest
 from dquant.runtime import StrategyRuntimeConfig
 from dquant.scheduler.persistence import ScreenerRunStore
 from dquant.scheduler.runner import ScreenerScheduler, bar_period_ms, last_closed_bar_ts
@@ -373,15 +380,21 @@ class TradingEngine:
 
         self.instruments: dict[str, Instrument] = {i.inst_id: i for i in _synth_instruments()}
         self.kill_switch = KillSwitch()
-        self.risk_manager = RiskManager(instruments=self.instruments, kill_switch=self.kill_switch)
+        self.risk_manager = RiskManager(
+            config=RiskConfig.from_settings(self.settings.risk),
+            instruments=self.instruments,
+            kill_switch=self.kill_switch,
+        )
         self.paper_broker = PaperBroker(self._session_factory, self.instruments)
         self.runtime_config = StrategyRuntimeConfig()
         self._runtime_revision = self.runtime_config.revision()
-        self._applied_sizing: tuple[Decimal, Decimal] | None = None
+        self._applied_sizing: tuple[Decimal, Decimal, Decimal] | None = None
         self._equity = Decimal("10000")
+        self._paper_realized_pnl = Decimal("0")
+        self._funding_rates: dict[str, Decimal] = {}
         self._last_equity_sync_ms = 0
         self._live_state_path = Path.cwd() / "data" / "live_state.json"
-        self._live_state: dict[str, dict[str, dict[str, str]]] = self._load_live_state()
+        self._live_state: dict[str, dict] = self._load_live_state()
         self._live_positions: list[Position] = []
         self._last_protection_sync_ms = 0
         self.strategies: list[BaseStrategy] = self._build_strategies()
@@ -400,12 +413,13 @@ class TradingEngine:
             return load_settings(path)
         return load_settings()
 
-    def _load_live_state(self) -> dict[str, dict[str, dict[str, str]]]:
-        """加载真实模拟盘持仓归属与保护单映射（重启后恢复管理关系）。"""
+    def _load_live_state(self) -> dict[str, dict]:
+        """加载真实模拟盘持仓归属、保护单映射与风控盈亏基线（重启后恢复状态）。"""
 
-        default: dict[str, dict[str, dict[str, str]]] = {
+        default: dict[str, dict] = {
             "owners": {},
             "protections": {},
+            "risk_tracking": {},
         }
         try:
             data = json.loads(self._live_state_path.read_text(encoding="utf-8"))
@@ -415,9 +429,11 @@ class TradingEngine:
             return default
         owners = data.get("owners")
         protections = data.get("protections")
+        risk_tracking = data.get("risk_tracking")
         return {
             "owners": dict(owners) if isinstance(owners, dict) else {},
             "protections": dict(protections) if isinstance(protections, dict) else {},
+            "risk_tracking": dict(risk_tracking) if isinstance(risk_tracking, dict) else {},
         }
 
     def _save_live_state(self) -> None:
@@ -535,6 +551,7 @@ class TradingEngine:
             instruments = await self._adapter.load_instruments(InstrumentType.SWAP)  # type: ignore[union-attr]
             self.instruments = {i.inst_id: i for i in instruments if i.quote == "USDT"}
             self.risk_manager = RiskManager(
+                config=RiskConfig.from_settings(self.settings.risk),
                 instruments=self.instruments,
                 kill_switch=self.kill_switch,
             )
@@ -769,7 +786,7 @@ class TradingEngine:
             divergence = self._divergence_for(candidate)
             position = next((item for item in positions if item.inst_id == inst_id), None)
             if position is not None:
-                position = position.model_copy(update={"mark_price": h4[-1].close})
+                position = position.model_copy(update={"mark_price": h1[-1].close})
             bars_since_entry = (
                 sum(1 for candle in h4 if candle.ts_ms >= position.opened_ts_ms)
                 if position is not None
@@ -814,6 +831,100 @@ class TradingEngine:
                 return div
         return None
 
+    def _sync_pnl_tracking(self, now_ms: int) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+        """计算当前有效权益、当日/本周盈亏及历史峰值权益，并按北京时间滚动基线。"""
+
+        if self.options.dry_run or self._gateway is None:
+            upl = sum(
+                (item.upl for item in self.paper_broker.list_positions()),
+                Decimal("0"),
+            )
+            effective_equity = max(Decimal("0.01"), self._equity + self._paper_realized_pnl + upl)
+        else:
+            effective_equity = max(Decimal("0.01"), self._equity)
+
+        tz_name = self.settings.timeframes.daily_close_tz or "Asia/Shanghai"
+        try:
+            tz = ZoneInfo(tz_name)
+        except Exception:  # noqa: BLE001
+            tz = ZoneInfo("Asia/Shanghai")
+        local_dt = datetime.fromtimestamp(max(0, now_ms) / 1000, tz=UTC).astimezone(tz)
+        day_key = local_dt.strftime("%Y-%m-%d")
+        iso_year, iso_week, _ = local_dt.isocalendar()
+        week_key = f"{iso_year}-W{iso_week:02d}"
+
+        tracking = self._live_state.setdefault("risk_tracking", {})
+        changed = False
+        if tracking.get("day_key") != day_key or "day_start_equity" not in tracking:
+            tracking["day_key"] = day_key
+            tracking["day_start_equity"] = str(effective_equity)
+            changed = True
+        if tracking.get("week_key") != week_key or "week_start_equity" not in tracking:
+            tracking["week_key"] = week_key
+            tracking["week_start_equity"] = str(effective_equity)
+            changed = True
+        try:
+            prev_peak = Decimal(str(tracking.get("peak_equity", effective_equity)))
+        except Exception:  # noqa: BLE001
+            prev_peak = effective_equity
+        peak_equity = max(prev_peak, effective_equity)
+        if str(peak_equity) != str(tracking.get("peak_equity")):
+            tracking["peak_equity"] = str(peak_equity)
+            changed = True
+        if changed:
+            try:
+                self._save_live_state()
+            except OSError:
+                pass
+
+        day_start = Decimal(str(tracking["day_start_equity"]))
+        week_start = Decimal(str(tracking["week_start_equity"]))
+        daily_pnl = effective_equity - day_start
+        weekly_pnl = effective_equity - week_start
+        return effective_equity, daily_pnl, weekly_pnl, peak_equity
+
+    def _build_market_risk_context(self, inst_id: str, now_ms: int) -> MarketRiskContext:
+        """汇总 BTC 趋势、近 24H 背离、1H 急涨急跌与不利资金费率上下文。"""
+
+        btc_id = "BTC-USDT-SWAP"
+        btc_regime = None
+        btc_bear_recent = False
+        btc_bull_recent = False
+        inputs = self._last_inputs
+        if inputs is not None:
+            for reg in inputs.regimes:
+                if reg.inst_id == btc_id:
+                    btc_regime = reg.state
+                    break
+            cutoff_ms = now_ms - 24 * 60 * 60 * 1000
+            for div in inputs.divergences:
+                if div.inst_id != btc_id or div.preliminary:
+                    continue
+                if cutoff_ms <= div.confirmed_ts <= now_ms:
+                    if div.kind in (DivergenceKind.BEAR_REGULAR, DivergenceKind.BEAR_HIDDEN):
+                        btc_bear_recent = True
+                    elif div.kind in (DivergenceKind.BULL_REGULAR, DivergenceKind.BULL_HIDDEN):
+                        btc_bull_recent = True
+
+        btc_one_hour_return: Decimal | None = None
+        btc_move_ts_ms: int | None = None
+        btc_h1 = self._recent_candles(btc_id, CandleBar.ONE_HOUR, limit=2)
+        if btc_h1:
+            latest = btc_h1[-1]
+            base_price = btc_h1[-2].close if len(btc_h1) >= 2 else latest.open
+            if base_price > 0:
+                btc_one_hour_return = (latest.close - base_price) / base_price
+                btc_move_ts_ms = latest.ts_ms + bar_period_ms(CandleBar.ONE_HOUR)
+
+        return MarketRiskContext(
+            btc_regime=btc_regime,
+            btc_bear_divergence_recent=btc_bear_recent,
+            btc_bull_divergence_recent=btc_bull_recent,
+            btc_one_hour_return=btc_one_hour_return,
+            btc_move_ts_ms=btc_move_ts_ms,
+            funding_rate=self._funding_rates.get(inst_id, Decimal("0")),
+        )
+
     async def strategy_and_risk_cycle(self, record) -> None:  # noqa: ANN001
         self._reload_strategies_if_needed()
         inputs = self._last_inputs
@@ -838,16 +949,21 @@ class TradingEngine:
             current_positions = self._positions_for_risk()
             strategy = self._strategy_for(signal.strategy_name)
             position_pct, position_multiplier, leverage = self._sizing_params(strategy)
+            effective_equity, daily_pnl, weekly_pnl, peak_equity = self._sync_pnl_tracking(
+                signal.created_ts_ms
+            )
+            market_ctx = self._build_market_risk_context(signal.inst_id, signal.created_ts_ms)
             request = RiskRequest(
                 signal=signal,
-                equity=self._equity,
+                equity=effective_equity,
                 instrument=self.instruments.get(signal.inst_id),
                 positions=current_positions,
                 pending_orders=(),
                 ts_ms=signal.created_ts_ms,
-                daily_pnl=Decimal("0"),
-                weekly_pnl=Decimal("0"),
-                market=MarketRiskContext(),
+                daily_pnl=daily_pnl,
+                weekly_pnl=weekly_pnl,
+                peak_equity=peak_equity,
+                market=market_ctx,
                 position_pct=position_pct,
                 position_multiplier=position_multiplier,
                 leverage=leverage,
@@ -941,6 +1057,8 @@ class TradingEngine:
 
         if signal.action in (SignalAction.CLOSE, SignalAction.REDUCE):
             pnl = self.paper_broker.close_position(signal.inst_id, pos_side, signal.price)
+            if pnl is not None:
+                self._paper_realized_pnl += pnl
             logger.info(
                 "模拟平仓完成 %s %s price=%s realized_pnl=%s",
                 signal.inst_id,
@@ -1084,25 +1202,44 @@ class TradingEngine:
         self._live_state["owners"][key] = signal.strategy_name
         protection_error: str | None = None
         if signal.stop_loss is not None:
-            try:
-                algo_ids = await self._gateway.place_protection_order(
-                    ProtectionRequest(
-                        source_cl_ord_id=order.cl_ord_id,
-                        inst_id=position.inst_id,
-                        pos_side=position.pos_side,
-                        size=position.size,
-                        stop_loss=signal.stop_loss,
-                        take_profits=tuple(signal.take_profits),
-                        mode="demo",
+            for attempt in range(2):
+                try:
+                    algo_ids = await self._gateway.place_protection_order(
+                        ProtectionRequest(
+                            source_cl_ord_id=order.cl_ord_id,
+                            inst_id=position.inst_id,
+                            pos_side=position.pos_side,
+                            size=position.size,
+                            stop_loss=signal.stop_loss,
+                            take_profits=tuple(signal.take_profits),
+                            mode="demo",
+                        )
                     )
+                    self._live_state["protections"][key] = {
+                        "algo_id": algo_ids.split(",")[0],
+                        "stop": str(signal.stop_loss),
+                    }
+                    protection_error = None
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    protection_error = str(exc)
+                    logger.error(
+                        "真实仓位保护单创建失败(第 %d/2 次) %s: %s",
+                        attempt + 1,
+                        signal.inst_id,
+                        exc,
+                    )
+                    if attempt == 0:
+                        await asyncio.sleep(0.5)
+            if protection_error is not None:
+                self.risk_manager.stop_opening(
+                    f"保护单创建失败已锁定开仓: {signal.inst_id} ({protection_error})"
                 )
-                self._live_state["protections"][key] = {
-                    "algo_id": algo_ids.split(",")[0],
-                    "stop": str(signal.stop_loss),
-                }
-            except Exception as exc:  # noqa: BLE001
-                protection_error = str(exc)
-                logger.error("真实仓位保护单创建失败 %s: %s", signal.inst_id, exc)
+                logger.critical(
+                    "保护单连续创建失败，已自动锁定新开仓，请立即检查持仓 %s: %s",
+                    signal.inst_id,
+                    protection_error,
+                )
         self._save_live_state()
         await self._refresh_live_positions()
         logger.info(
@@ -1141,18 +1278,13 @@ class TradingEngine:
         stop_loss: Decimal,
         source_id: str,
     ) -> bool:
+        """先挂新保护止损单、确认成功后再撤销旧单，杜绝无止损裸奔窗口。"""
+
         if self._gateway is None or self._adapter is None:
             return False
         key = self._position_key(inst_id, pos_side)
         old = self._live_state["protections"].get(key, {})
-        algo_id = old.get("algo_id")
-        if algo_id:
-            cancel_fn = getattr(self._adapter, "cancel_algo_order", None)
-            if cancel_fn is not None:
-                try:
-                    await cancel_fn(inst_id, algo_id)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("撤销旧保护单失败 %s %s: %s", inst_id, algo_id, exc)
+        old_algo_id = old.get("algo_id")
         try:
             algo_ids = await self._gateway.place_protection_order(
                 ProtectionRequest(
@@ -1166,13 +1298,29 @@ class TradingEngine:
                 )
             )
         except Exception as exc:  # noqa: BLE001
-            logger.error("更新保护单失败 %s: %s", inst_id, exc)
+            logger.error("挂设新保护单失败，保留原有止损单保护 %s: %s", inst_id, exc)
             return False
+
+        new_algo_id = algo_ids.split(",")[0]
         self._live_state["protections"][key] = {
-            "algo_id": algo_ids.split(",")[0],
+            "algo_id": new_algo_id,
             "stop": str(stop_loss),
         }
         self._save_live_state()
+
+        if old_algo_id and old_algo_id != new_algo_id:
+            cancel_fn = getattr(self._adapter, "cancel_algo_order", None)
+            if cancel_fn is not None:
+                try:
+                    await cancel_fn(inst_id, old_algo_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "新保护单已生效，但撤销旧保护单失败 %s %s: %s",
+                        inst_id,
+                        old_algo_id,
+                        exc,
+                    )
+
         logger.info("真实移动止损更新 %s %s -> %s", inst_id, pos_side.value, stop_loss)
         return True
 
@@ -1232,12 +1380,13 @@ class TradingEngine:
             atr_period = int(mhd.params["atr_period"])
         except (KeyError, ArithmeticError, ValueError):
             return
+        bar = self._mhd_management_bar(mhd)
         await self._refresh_live_positions()
         await self._sync_live_protections()
         for position in list(self._live_positions):
             if position.strategy != "MHD":
                 continue
-            candles = self._recent_four_hour_candles(position.inst_id)
+            candles = self._recent_candles(position.inst_id, bar)
             if len(candles) < max(20, atr_period + 2):
                 continue
             highs = [float(candle.high) for candle in candles]
@@ -1331,11 +1480,12 @@ class TradingEngine:
         signature = (pct, multiplier, leverage)
         if self._applied_sizing == signature:
             return
+        bar = self._mhd_management_bar(mhd)
         positions = [
             item for item in self.paper_broker.list_positions() if item.strategy == "MHD"
         ]
         for position in positions:
-            candles = self._recent_four_hour_candles(position.inst_id)
+            candles = self._recent_candles(position.inst_id, bar)
             if not candles:
                 continue
             price = candles[-1].close
@@ -1377,10 +1527,11 @@ class TradingEngine:
             atr_period = int(mhd.params["atr_period"])
         except (KeyError, ArithmeticError, ValueError):
             return
+        bar = self._mhd_management_bar(mhd)
         for position in self.paper_broker.list_positions():
             if position.strategy != "MHD":
                 continue
-            candles = self._recent_four_hour_candles(position.inst_id)
+            candles = self._recent_candles(position.inst_id, bar)
             if len(candles) < max(20, atr_period + 2):
                 continue
             highs = [float(candle.high) for candle in candles]
@@ -1401,6 +1552,8 @@ class TradingEngine:
                     pnl = self.paper_broker.close_position(
                         position.inst_id, position.pos_side, mark
                     )
+                    if pnl is not None:
+                        self._paper_realized_pnl += pnl
                     logger.info(
                         "模拟止损触发 %s long price=%s stop=%s pnl=%s",
                         position.inst_id,
@@ -1427,6 +1580,8 @@ class TradingEngine:
                     pnl = self.paper_broker.close_position(
                         position.inst_id, position.pos_side, mark
                     )
+                    if pnl is not None:
+                        self._paper_realized_pnl += pnl
                     logger.info(
                         "模拟止损触发 %s short price=%s stop=%s pnl=%s",
                         position.inst_id,
@@ -1448,20 +1603,51 @@ class TradingEngine:
                         "模拟移动止损更新 %s short -> %s", position.inst_id, candidate
                     )
 
-    def _recent_four_hour_candles(self, inst_id: str, limit: int = 350) -> list:
+    @staticmethod
+    def _mhd_management_bar(mhd: BaseStrategy | None) -> CandleBar:
+        """解析 MHD 策略对应的持仓维护周期，确保与开仓周期一致（AUTO 默认 1H）。"""
+
+        if mhd is None:
+            return CandleBar.ONE_HOUR
+        raw = str(mhd.params.get("timeframe", "1H")).strip().upper()
+        mapping = {
+            "5M": CandleBar.FIVE_MINUTE,
+            "15M": CandleBar.FIFTEEN_MINUTE,
+            "1H": CandleBar.ONE_HOUR,
+            "4H": CandleBar.FOUR_HOUR,
+            "1D": CandleBar.ONE_DAY,
+            "AUTO": CandleBar.ONE_HOUR,
+        }
+        return mapping.get(raw, CandleBar.ONE_HOUR)
+
+    def _active_trigger_bar(self) -> CandleBar:
+        """决定主循环采集与触发策略的最小收盘周期。"""
+
+        mhd = self._strategy_for("MHD")
+        if mhd is None:
+            return CandleBar.ONE_HOUR
+        raw = str(mhd.params.get("timeframe", "1H")).strip().upper()
+        if raw == "5M" or raw == "AUTO":
+            return CandleBar.FIVE_MINUTE
+        if raw == "15M":
+            return CandleBar.FIFTEEN_MINUTE
+        return CandleBar.ONE_HOUR
+
+    def _recent_candles(self, inst_id: str, bar: CandleBar, limit: int = 350) -> list:
         session = self._session_factory()
         try:
             now = utc_now_ms()
             candles = [
                 candle
-                for candle in load_candles_between(
-                    session, inst_id, CandleBar.FOUR_HOUR, 0, now
-                )
+                for candle in load_candles_between(session, inst_id, bar, 0, now)
                 if candle.confirmed
             ]
             return candles[-limit:]
         finally:
             session.close()
+
+    def _recent_four_hour_candles(self, inst_id: str, limit: int = 350) -> list:
+        return self._recent_candles(inst_id, CandleBar.FOUR_HOUR, limit=limit)
 
     def _persist_signal(self, signal, decision, *, status: str | None = None) -> None:  # noqa: ANN001
         """把策略信号与风控裁决落库，供 API / 前端读取（幂等 upsert）。"""
@@ -1556,7 +1742,8 @@ class TradingEngine:
             len(initial_record.candidates),
         )
         await self.strategy_and_risk_cycle(initial_record)
-        last_1h_ts = last_closed_bar_ts(utc_now_ms(), CandleBar.ONE_HOUR)
+        trigger_bar = self._active_trigger_bar()
+        last_trigger_ts = last_closed_bar_ts(utc_now_ms(), trigger_bar)
         while True:
             try:
                 await self.maintenance_cycle()
@@ -1570,13 +1757,17 @@ class TradingEngine:
                         record.run_id,
                         len(record.candidates),
                     )
-                current_1h = last_closed_bar_ts(now, CandleBar.ONE_HOUR)
-                if self._last_record is not None and current_1h != last_1h_ts:
-                    # 先采集刚收盘的 1H K 线，再让 MHD 在确认那根收盘生成信号。
+                next_trigger_bar = self._active_trigger_bar()
+                if next_trigger_bar != trigger_bar:
+                    trigger_bar = next_trigger_bar
+                    last_trigger_ts = last_closed_bar_ts(now, trigger_bar)
+                current_trigger = last_closed_bar_ts(now, trigger_bar)
+                if self._last_record is not None and current_trigger != last_trigger_ts:
+                    # 先采集刚收盘周期 K 线，再触发策略信号与持仓维护。
                     await self.collect_once()
                     await self.strategy_and_risk_cycle(self._last_record)
                     await self.maintenance_cycle()
-                    last_1h_ts = current_1h
+                    last_trigger_ts = current_trigger
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001

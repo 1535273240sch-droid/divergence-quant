@@ -58,6 +58,8 @@ class MHDTimeframeStats:
     max_drawdown_pct: float
     profit_factor: float | None
     avg_hold_bars: float
+    portfolio_slots: int = 1
+    skipped_by_capacity: int = 0
     trades_detail: list[MHDTrade] = field(default_factory=list)
     per_instrument: dict[str, dict[str, Any]] = field(default_factory=dict)
 
@@ -394,27 +396,32 @@ def _simulate_instrument(
         exit_index = len(rows) - 1
         raw_exit = closes[-1]
         reason = "end_of_data"
+        # 严守因果律：先用上一根已收盘 K 线推算出的旧止损检查当前 K 线是否触发，
+        # 仅当当前 K 线收盘未止损时，才用当前 K 线高低点与 ATR 更新下一根使用的移动止损。
+        best_price = raw_entry
         for index in range(entry_index + 1, len(rows)):
-            atr_now = atr_values[index]
-            if not (atr_now == atr_now) or atr_now <= 0:
-                atr_now = atr_entry
-            atr_decimal = Decimal(str(float(atr_now)))
             if side == "long":
-                reference = max(highs[entry_index : index + 1])
-                stop = trailing_stop(side, Decimal(str(reference)), atr_decimal, atr_mult, stop)
                 if lows[index] <= float(stop):
                     exit_index = index
                     raw_exit = min(opens[index], float(stop))
                     reason = "atr_stop"
                     break
+                best_price = max(best_price, highs[index])
             else:
-                reference = min(lows[entry_index : index + 1])
-                stop = trailing_stop(side, Decimal(str(reference)), atr_decimal, atr_mult, stop)
                 if highs[index] >= float(stop):
                     exit_index = index
                     raw_exit = max(opens[index], float(stop))
                     reason = "atr_stop"
                     break
+                best_price = min(best_price, lows[index])
+
+            atr_now = atr_values[index]
+            if not (atr_now == atr_now) or atr_now <= 0:
+                atr_now = atr_entry
+            atr_decimal = Decimal(str(float(atr_now)))
+            stop = trailing_stop(
+                side, Decimal(str(best_price)), atr_decimal, atr_mult, stop
+            )
         exit_price = (
             raw_exit * (1.0 - slippage_rate)
             if side == "long"
@@ -454,27 +461,54 @@ def _build_stats(
     bars: int,
     instruments: int,
     per_instrument: dict[str, dict[str, Any]],
+    *,
+    max_positions: int = 3,
 ) -> MHDTimeframeStats:
-    trades_sorted = sorted(trades, key=lambda item: item.entry_ts_ms)
-    wins = sum(1 for trade in trades_sorted if trade.return_pct > 0)
-    sum_returns = 0.0
+    """按时间顺序模拟组合槽位与真实资金占用，杜绝多币种并发交易叠乘虚高。"""
+
+    candidates = sorted(trades, key=lambda item: (item.entry_ts_ms, item.inst_id))
+    slots = 1 if instruments <= 1 else max(1, min(instruments, max_positions))
+    slot_weight = 1.0 / slots
+
+    active: list[MHDTrade] = []
+    executed: list[MHDTrade] = []
+    skipped_by_capacity = 0
     equity = 1.0
     peak = 1.0
     max_drawdown = 0.0
-    gross_profit = 0.0
-    gross_loss = 0.0
-    for trade in trades_sorted:
-        r = trade.return_pct / 100.0
-        equity *= 1.0 + r
+
+    def _settle_trade(trade: MHDTrade) -> None:
+        nonlocal equity, peak, max_drawdown
+        portfolio_r = (trade.return_pct / 100.0) * slot_weight
+        equity = max(0.0, equity * (1.0 + portfolio_r))
         peak = max(peak, equity)
         if peak > 0:
-            max_drawdown = max(max_drawdown, (peak - equity) / peak * 100)
-        if trade.return_pct > 0:
-            gross_profit += trade.return_pct
-        elif trade.return_pct < 0:
-            gross_loss += trade.return_pct
-        sum_returns += trade.return_pct
-    count = len(trades_sorted)
+            max_drawdown = max(max_drawdown, (peak - equity) / peak * 100.0)
+
+    for trade in candidates:
+        due = sorted(
+            [item for item in active if item.exit_ts_ms <= trade.entry_ts_ms],
+            key=lambda item: (item.exit_ts_ms, item.inst_id),
+        )
+        if due:
+            due_ids = {id(item) for item in due}
+            active = [item for item in active if id(item) not in due_ids]
+            for closed in due:
+                _settle_trade(closed)
+        if len(active) >= slots or any(item.inst_id == trade.inst_id for item in active):
+            skipped_by_capacity += 1
+            continue
+        active.append(trade)
+        executed.append(trade)
+
+    for remaining in sorted(active, key=lambda item: (item.exit_ts_ms, item.inst_id)):
+        _settle_trade(remaining)
+
+    wins = sum(1 for trade in executed if trade.return_pct > 0)
+    sum_returns = sum(trade.return_pct for trade in executed)
+    gross_profit = sum(trade.return_pct for trade in executed if trade.return_pct > 0)
+    gross_loss = sum(trade.return_pct for trade in executed if trade.return_pct < 0)
+    count = len(executed)
     total_return = (equity - 1.0) * 100.0 if equity > 0 else -100.0
     profit_factor = (
         gross_profit / abs(gross_loss)
@@ -494,8 +528,10 @@ def _build_stats(
         avg_return_pct=(sum_returns / count) if count else 0.0,
         max_drawdown_pct=max_drawdown,
         profit_factor=profit_factor,
-        avg_hold_bars=(sum(t.bars_held for t in trades_sorted) / count) if count else 0.0,
-        trades_detail=trades_sorted,
+        avg_hold_bars=(sum(t.bars_held for t in executed) / count) if count else 0.0,
+        portfolio_slots=slots,
+        skipped_by_capacity=skipped_by_capacity,
+        trades_detail=executed,
         per_instrument=per_instrument,
     )
 
@@ -515,6 +551,7 @@ def run_mhd_backtests(
     fee_rate: float = 0.0005,
     slippage_rate: float = 0.0002,
     funding_rate_8h: float = 0.0001,
+    max_positions: int = 3,
     persist: bool = True,
 ) -> list[MHDTimeframeStats]:
     """对指定周期执行历史回测；mhd_body = MHD 方向 + 实心转虚心入场 + 固定盈亏比。"""
@@ -594,6 +631,7 @@ def run_mhd_backtests(
                     total_bars,
                     len(instruments),
                     per_instrument,
+                    max_positions=max_positions,
                 )
             )
     finally:

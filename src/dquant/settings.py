@@ -52,6 +52,7 @@ class RiskSettings(BaseModel):
 
     profile: Literal["small_account", "standard"] = "small_account"
     risk_per_trade: float = Field(default=0.015, gt=0, le=1)
+    fixed_fraction_risk_cap: float | None = Field(default=None, gt=0, le=1)
     max_positions: int = Field(default=3, ge=1)
     max_same_direction: int = Field(default=2, ge=1)
     max_gross_leverage: float = Field(default=3, gt=0)

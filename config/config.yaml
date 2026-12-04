@@ -25,6 +25,7 @@ universe:
 risk:
   profile: small_account
   risk_per_trade: 0.015
+  fixed_fraction_risk_cap: 0.03
   max_positions: 3
   max_same_direction: 2
   max_gross_leverage: 3

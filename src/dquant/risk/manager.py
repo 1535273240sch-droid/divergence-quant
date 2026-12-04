@@ -52,6 +52,7 @@ class RiskConfig:
 
     profile: Literal["small_account", "standard"] = "small_account"
     risk_per_trade: Decimal | None = None
+    fixed_fraction_risk_cap: Decimal | None = None
     max_positions: int = 3
     max_same_direction: int = 2
     max_gross_leverage: Decimal = Decimal("3")
@@ -93,6 +94,11 @@ class RiskConfig:
             raise RiskInputError("btc_spike_lock_ms must be positive")
         if not 0 < values["risk_per_trade"] <= 1:
             raise RiskInputError("risk_per_trade must be between 0 and 1")
+        if self.fixed_fraction_risk_cap is not None:
+            cap_val = _decimal(self.fixed_fraction_risk_cap, "fixed_fraction_risk_cap")
+            if not 0 < cap_val <= 1:
+                raise RiskInputError("fixed_fraction_risk_cap must be between 0 and 1")
+            object.__setattr__(self, "fixed_fraction_risk_cap", cap_val)
         for name in ("daily_loss_limit", "weekly_loss_limit", "max_drawdown_kill"):
             if not 0 < values[name] <= 1:
                 raise RiskInputError(f"{name} must be between 0 and 1")
@@ -116,6 +122,7 @@ class RiskConfig:
         return cls(
             profile=getattr(settings, "profile", "small_account"),
             risk_per_trade=getattr(settings, "risk_per_trade", None),
+            fixed_fraction_risk_cap=getattr(settings, "fixed_fraction_risk_cap", None),
             max_positions=getattr(settings, "max_positions", 3),
             max_same_direction=getattr(settings, "max_same_direction", 2),
             max_gross_leverage=getattr(settings, "max_gross_leverage", Decimal("3")),
@@ -281,9 +288,20 @@ class RiskManager:
                 leverage=normalized.leverage,
                 entry_price=signal.price,
                 instrument=instrument,
+                pool_factor=normalized.pool_factor,
+                market_factor=market_factor,
+                weekend_factor=weekend_factor,
+                stop_loss_price=signal.stop_loss,
+                max_risk_fraction=self.config.fixed_fraction_risk_cap,
             )
             sizing_mode = "fixed_fraction"
-            decision_risk_fraction = normalized.position_pct
+            decision_risk_fraction = (
+                self.config.fixed_fraction_risk_cap
+                if sizing.risk_capped and self.config.fixed_fraction_risk_cap is not None
+                else normalized.position_pct
+            )
+            if sizing.risk_capped:
+                factor_notes.append(f"risk_cap={self.config.fixed_fraction_risk_cap}")
         else:
             sizing = calculate_position_size(
                 equity=normalized.equity,

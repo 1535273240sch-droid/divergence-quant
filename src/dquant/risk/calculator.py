@@ -63,7 +63,7 @@ def max_drawdown(equity_curve: Sequence[Decimal | int | float | str]) -> Decimal
 
 @dataclass(frozen=True, slots=True)
 class PositionSizing:
-    """仓位计算结果，包含小资金不拆单模式标记。"""
+    """仓位计算结果，包含小资金不拆单模式与单笔风控上限裁剪标记。"""
 
     qty: Decimal
     raw_qty: Decimal
@@ -71,6 +71,7 @@ class PositionSizing:
     risk_per_contract: Decimal
     single_tp_mode: bool
     rejected: bool
+    risk_capped: bool = False
 
 
 def calculate_position_size(
@@ -136,13 +137,22 @@ def calculate_fixed_fraction_size(
     leverage: Decimal | int | float | str = Decimal("1"),
     entry_price: Decimal | int | float | str,
     instrument: Instrument,
+    pool_factor: Decimal | int | float | str = Decimal("1"),
+    market_factor: Decimal | int | float | str = Decimal("1"),
+    weekend_factor: Decimal | int | float | str = Decimal("1"),
+    stop_loss_price: Decimal | int | float | str | None = None,
+    max_risk_fraction: Decimal | int | float | str | None = None,
 ) -> PositionSizing:
-    """按账户权益固定比例计算合约张数（MHD 默认 50% 保证金仓位）。
+    """按账户权益固定比例计算合约张数（支持风控系数折减与单笔最大止损上限裁剪）。
 
     ``position_pct`` 是保证金占权益的比例，``position_multiplier`` 是前端可调的
-    仓位倍数，``leverage`` 是合约杠杆；三者共同决定目标名义价值：
+    仓位倍数，``leverage`` 是合约杠杆；叠加市场/周末/池子风控系数决定目标名义价值：
 
         notional = equity × position_pct × position_multiplier × leverage
+                   × pool_factor × market_factor × weekend_factor
+
+    当同时提供 ``stop_loss_price`` 与 ``max_risk_fraction`` 时，会以损定仓对数量做上限裁剪，
+    确保单笔止损亏损不超过 ``equity × max_risk_fraction × 各级风控系数``。
     """
 
     equity_decimal = _as_decimal(equity, "equity")
@@ -150,6 +160,9 @@ def calculate_fixed_fraction_size(
     multiplier_decimal = _as_decimal(position_multiplier, "position_multiplier")
     leverage_decimal = _as_decimal(leverage, "leverage")
     entry_decimal = _as_decimal(entry_price, "entry_price")
+    pool_decimal = _as_decimal(pool_factor, "pool_factor")
+    market_decimal = _as_decimal(market_factor, "market_factor")
+    weekend_decimal = _as_decimal(weekend_factor, "weekend_factor")
 
     if equity_decimal <= 0:
         raise RiskInputError("equity must be positive")
@@ -161,22 +174,45 @@ def calculate_fixed_fraction_size(
         raise RiskInputError("leverage must be within [1, 20]")
     if entry_decimal <= 0:
         raise RiskInputError("entry_price must be positive")
+    if any(factor < 0 for factor in (pool_decimal, market_decimal, weekend_decimal)):
+        raise RiskInputError("position sizing factors cannot be negative")
     if instrument.ct_val <= 0 or instrument.lot_sz <= 0 or instrument.min_sz <= 0:
         raise RiskInputError("instrument contract value and size steps must be positive")
 
-    notional = equity_decimal * pct_decimal * multiplier_decimal * leverage_decimal
-    risk_per_contract = entry_decimal * instrument.ct_val
-    raw_qty = notional / risk_per_contract
+    combined_factor = pool_decimal * market_decimal * weekend_decimal
+    notional = (
+        equity_decimal * pct_decimal * multiplier_decimal * leverage_decimal * combined_factor
+    )
+    notional_per_contract = entry_decimal * instrument.ct_val
+    raw_qty = notional / notional_per_contract
+    risk_capped = False
+
+    if stop_loss_price is not None and max_risk_fraction is not None:
+        stop_decimal = _as_decimal(stop_loss_price, "stop_loss_price")
+        cap_decimal = _as_decimal(max_risk_fraction, "max_risk_fraction")
+        if stop_decimal <= 0:
+            raise RiskInputError("stop_loss_price must be positive")
+        if not 0 < cap_decimal <= 1:
+            raise RiskInputError("max_risk_fraction must be between 0 and 1")
+        stop_distance = abs(entry_decimal - stop_decimal)
+        if stop_distance > 0:
+            max_loss_amount = equity_decimal * cap_decimal * combined_factor
+            risk_cap_qty = max_loss_amount / (stop_distance * instrument.ct_val)
+            if risk_cap_qty < raw_qty:
+                raw_qty = risk_cap_qty
+                risk_capped = True
+
     qty = round_down_to_step(raw_qty, instrument.lot_sz)
     rejected = qty < instrument.min_sz
     single_tp_mode = not rejected and (qty < instrument.lot_sz * 2 or qty < instrument.min_sz * 2)
     return PositionSizing(
         qty=Decimal("0") if rejected else qty,
         raw_qty=raw_qty,
-        risk_amount=notional,
-        risk_per_contract=risk_per_contract,
+        risk_amount=qty * notional_per_contract if risk_capped else notional,
+        risk_per_contract=notional_per_contract,
         single_tp_mode=single_tp_mode,
         rejected=rejected,
+        risk_capped=risk_capped,
     )
 
 
