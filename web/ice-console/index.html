@@ -3,20 +3,24 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#FAF9F6" />
-    <title>CHRONO QUANT · 冰透银白量化控制台</title>
-    <meta name="description" content="CHRONO QUANT · 实时行情、信号确认与多用户账户控制台" />
+    <meta name="theme-color" content="#000000" id="themeColorMeta" />
+    <title>CHRONO QUANT · 顶级量化交易终端</title>
+    <meta name="description" content="CHRONO QUANT · 实时行情、MHD 背离策略、信号确认与多用户量化控制台" />
     <link
       rel="icon"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop stop-color='%23ffffff'/%3E%3Cstop offset='1' stop-color='%23dbeafe'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)' stroke='%23cbd5e1'/%3E%3Ctext x='16' y='21' font-family='Arial' font-size='11' font-weight='700' fill='%230f172a' text-anchor='middle'%3ECQ%3C/text%3E%3C/svg%3E"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%230c1016' stroke='%2300f5a0' stroke-width='1.5'/%3E%3Ctext x='16' y='21' font-family='monospace' font-size='11' font-weight='700' fill='%23ffffff' text-anchor='middle'%3ECQ%3C/text%3E%3C/svg%3E"
     />
     <link rel="preload" href="fonts/jetbrains-mono-500.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="fonts/inter-500.woff2" as="font" type="font/woff2" crossorigin />
-    <link rel="stylesheet" href="assets/ice.css?v=20261029c17" />
+    <link rel="stylesheet" href="assets/ice.css?v=20261205r2" />
     <script>
       (function() {
-        var t = localStorage.getItem('cq.theme') || 'obsidian';
+        var t = 'obsidian';
+        try { t = localStorage.getItem('cq.theme') || 'obsidian'; } catch (e) {}
+        if (t !== 'ice') t = 'obsidian';
         document.documentElement.setAttribute('data-theme', t);
+        var meta = document.getElementById('themeColorMeta');
+        if (meta) meta.setAttribute('content', t === 'ice' ? '#ece5d9' : '#000000');
       })();
     </script>
   </head>
@@ -220,10 +224,10 @@
             <div class="chart-stage">
               <div class="chart-watermark" aria-hidden="true"><span id="wmSymbol">BTC</span><em>PERP · 4H</em></div>
               <div class="chart-legend" id="chartLegend">
-                <span class="lg-item"><i style="--c: #0f766e"></i>MA7 <b class="num" id="ma7v">—</b></span>
-                <span class="lg-item"><i style="--c: #6d5c49"></i>MA25 <b class="num" id="ma25v">—</b></span>
-                <span class="lg-item"><i style="--c: #b45309"></i>MA99 <b class="num" id="ma99v">—</b></span>
-                <span class="lg-item"><i style="--c: #0f766e"></i>MACD 12,26,9</span>
+                <span class="lg-item"><i class="lg-dot lg-ma7"></i>MA7 <b class="num" id="ma7v">—</b></span>
+                <span class="lg-item"><i class="lg-dot lg-ma25"></i>MA25 <b class="num" id="ma25v">—</b></span>
+                <span class="lg-item"><i class="lg-dot lg-ma99"></i>MA99 <b class="num" id="ma99v">—</b></span>
+                <span class="lg-item"><i class="lg-dot lg-macd"></i>MACD 12,26,9</span>
                 <span class="lg-ohlc" id="ohlcReadout">O <b>—</b> H <b>—</b> L <b>—</b> C <b>—</b></span>
               </div>
               <div class="chart-frame" id="chart"></div>
@@ -428,7 +432,7 @@
         </section>
         <section class="acct-block">
           <h3>MHD 多周期绩效 <span class="micro">BACKTEST</span></h3>
-          <p class="factor-hint">当前口径：MHD 原始入场（摆动点确认收盘开仓）+ ATR 移动止损；固定仓位，已计入手续费与滑点。</p>
+          <p class="factor-hint">当前口径：MHD 原始入场（摆动点确认收盘开仓）+ 因果 ATR 移动止损；多币种按最大并发槽位分摊资金，已计入手续费、滑点与 8H 资金费率。</p>
           <div class="mhd-perf-actions">
             <button class="btn btn-primary" id="mhdRunBacktest" type="button">运行周期回测</button>
           </div>
@@ -477,9 +481,9 @@
 
     <script src="vendor/lightweight-charts.standalone.production.js"></script>
     <script>window.CQ_LIVE = 1;</script>
-    <script src="assets/ice.js?v=20261029c17"></script>
-    <script src="assets/live.js?v=20261029c17"></script>
-    <script src="assets/factors.js?v=20261029c17"></script>
-    <script src="assets/strategy.js?v=20261029c17"></script>
+    <script src="assets/ice.js?v=20261205r2"></script>
+    <script src="assets/live.js?v=20261205r2"></script>
+    <script src="assets/factors.js?v=20261205r2"></script>
+    <script src="assets/strategy.js?v=20261205r2"></script>
   </body>
 </html>

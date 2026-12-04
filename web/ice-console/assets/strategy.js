@@ -1,5 +1,5 @@
 /* ============================================================
-   MHD STRATEGY · 参数热加载 / 仓位预览 / 模拟持仓
+   MHD STRATEGY · 参数热加载 / 仓位与风险预览 / 模拟持仓 / 回测绩效
    ============================================================ */
 (function () {
   "use strict";
@@ -8,6 +8,7 @@
   var mhd = null;
   var balance = 0;
   var timer = null;
+  var bound = false;
 
   function el(id) { return document.getElementById(id); }
   function token() { return localStorage.getItem("cq.jwt") || ""; }
@@ -50,7 +51,11 @@
     drawer.classList.add("is-open");
     el("scrim").classList.add("is-open");
     refresh();
-    if (!timer) timer = setInterval(refreshPositions, 5000);
+    if (!timer) {
+      timer = setInterval(function () {
+        if (!document.hidden) refreshPositions();
+      }, 5000);
+    }
   }
 
   function close() {
@@ -71,6 +76,7 @@
   function loadStrategy() {
     if (!token()) {
       el("mhdStatus").textContent = "请先登录后再修改策略参数。";
+      preview();
       return;
     }
     http("/strategies").then(function (rows) {
@@ -88,8 +94,8 @@
       el("mhdMinD").value = p.min_d == null ? 0.5 : p.min_d;
       el("mhdPeakLookback").value = p.peak_lookback == null ? 120 : p.peak_lookback;
       el("mhdStatus").textContent = mhd.enabled
-        ? "MHD 已启用 · 参数保存后引擎 30 秒内热加载"
-        : "MHD 当前未启用，可在配置中调整 active 列表";
+        ? "MHD 已启用 · 参数保存后引擎 30 秒内热加载（风控单笔止损上限 ≤ 3.0% 权益）"
+        : "MHD 当前未启用，可在因子矩阵中选择并应用组合";
       preview();
     }).catch(function (err) {
       el("mhdStatus").textContent = err && err.message ? err.message : "加载策略失败";
@@ -108,12 +114,22 @@
     var pct = num("mhdPct", 50) / 100;
     var mult = num("mhdMult", 1);
     var lev = num("mhdLev", 3);
-    var margin = balance * pct * mult;
-    var notional = margin * lev;
-    el("mhdPreview").innerHTML = balance > 0
-      ? "预计保证金 <b>≈ " + margin.toFixed(2) + " USDT</b> · 名义仓位 ≈ " +
-        notional.toFixed(2) + " USDT · " + lev + "x"
-      : "登录后显示预计保证金与名义仓位";
+    var grossRatio = pct * mult * lev;
+    var previewEl = el("mhdPreview");
+    if (!previewEl) return;
+    if (balance > 0) {
+      var margin = balance * pct * mult;
+      var notional = margin * lev;
+      var maxLossCap = balance * 0.03;
+      previewEl.innerHTML =
+        "预计保证金 <b>≈ " + margin.toFixed(2) + " USDT</b> · 名义仓位 <b>≈ " +
+        notional.toFixed(2) + " USDT</b> (" + grossRatio.toFixed(2) + "x 权益)<br>" +
+        "风控硬顶：单笔止损自动裁剪 ≤ <b>" + maxLossCap.toFixed(2) + " USDT (3.0%)</b>";
+    } else {
+      previewEl.innerHTML =
+        "目标名义倍数 <b>" + grossRatio.toFixed(2) + "x 权益</b>（" +
+        Math.round(pct * 100) + "% 保证金 × " + mult.toFixed(1) + " × " + lev + "x）· 单笔风控上限 3.0%";
+    }
   }
 
   function refreshPositions() {
@@ -159,7 +175,7 @@
       var cls = ret >= 0 ? "up" : "down";
       var pf = m.profit_factor == null ? "—" : Number(m.profit_factor).toFixed(2);
       html += "<tr><td>" + esc(row.timeframe) + "</td>" +
-        "<td>" + atr + "</td>" +
+        "<td>" + esc(atr) + "</td>" +
         "<td>" + Number(m.trades || 0) + "</td>" +
         "<td>" + Number(m.win_rate_pct || 0).toFixed(1) + "%</td>" +
         '<td class="' + cls + '">' + ret.toFixed(2) + "%</td>" +
@@ -175,15 +191,12 @@
       renderPerformance((data && data.results) || []);
     }).catch(function () {
       var holder = el("mhdPerformance");
-      if (holder) holder.innerHTML = '<div class="agent-loading">绩效数据加载失败</div>';
+      if (holder) holder.innerHTML = '<div class="agent-loading">连接后端 API 后可查看多周期历史回测绩效</div>';
     });
   }
 
   function runBacktest() {
-    if (!token()) {
-      toast("请先登录", true);
-      return;
-    }
+    if (!token()) { toast("请先登录", true); return; }
     var btn = el("mhdRunBacktest");
     if (btn) {
       btn.disabled = true;
@@ -202,15 +215,16 @@
         mhd_filter_lookback: 20,
         entry_window: 20,
         fee_rate: 0.0005,
-        slippage_rate: 0.0002
+        slippage_rate: 0.0002,
+        funding_rate_8h: 0.0001
       }
     }).then(function (res) {
-      CQ.toast("MHD 多周期回测完成");
+      toast("MHD 多周期因果回测完成");
       var results = (res && res.results) || [];
       renderPerformance(results);
       loadPerformance();
     }).catch(function (err) {
-      CQ.toast((err && err.message) || "回测失败", true);
+      toast((err && err.message) || "回测失败", true);
     }).finally(function () {
       if (btn) {
         btn.disabled = false;
@@ -220,10 +234,7 @@
   }
 
   function save() {
-    if (!token()) {
-      toast("请先登录", true);
-      return;
-    }
+    if (!token()) { toast("请先登录", true); return; }
     var params = {
       timeframe: (el("mhdTimeframe") && el("mhdTimeframe").value) || "1H",
       position_pct: num("mhdPct", 50) / 100,
@@ -254,7 +265,9 @@
     });
   }
 
-  document.addEventListener("DOMContentLoaded", function () {
+  function bind() {
+    if (bound) return;
+    bound = true;
     if (el("strategyOpen")) el("strategyOpen").addEventListener("click", open);
     if (el("strategyClose")) el("strategyClose").addEventListener("click", close);
     if (el("mhdSave")) el("mhdSave").addEventListener("click", save);
@@ -262,16 +275,12 @@
     ["mhdPct", "mhdMult", "mhdLev"].forEach(function (id) {
       if (el(id)) el(id).addEventListener("input", preview);
     });
-  });
+  }
 
-  if (document.readyState !== "loading") {
-    if (el("strategyOpen")) el("strategyOpen").addEventListener("click", open);
-    if (el("strategyClose")) el("strategyClose").addEventListener("click", close);
-    if (el("mhdSave")) el("mhdSave").addEventListener("click", save);
-    if (el("mhdRunBacktest")) el("mhdRunBacktest").addEventListener("click", runBacktest);
-    ["mhdPct", "mhdMult", "mhdLev"].forEach(function (id) {
-      if (el(id)) el(id).addEventListener("input", preview);
-    });
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", bind);
+  } else {
+    bind();
   }
 
   window.CQ = window.CQ || {};

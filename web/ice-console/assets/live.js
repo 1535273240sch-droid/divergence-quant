@@ -1,11 +1,6 @@
 /* ============================================================
    CHRONO QUANT · LIVE BRIDGE
-   把冰白控制台从「演示数据」接到真实 /api/v1 后端。
-
-   - 鉴权：密码 + TOTP 登录换 JWT，存 localStorage
-   - K 线：引擎 SQLite（真实采集）
-   - 盘口 / 成交 / Ticker：后端转发 OKX 公共接口
-   - 选币 / 信号 / 概览：引擎库投影
+   对接 /api/v1 真实后端 · 请求竞态取消 · DOM 池复用 · 离线优雅降级
    ============================================================ */
 (function () {
   "use strict";
@@ -22,26 +17,54 @@
   var factorItems = [];
   var factorSelection = {};
   var showMhdMarkers = true;
-
   var ui = { symbol: "BTC", tf: "4H" };
 
-  /* ---------------- HTTP ---------------- */
+  // 每个数据通道独立 AbortController + 递增序号，彻底消除切币/切周期竞态覆盖
+  var controllers = {};
+  var seqMap = { candles: 0, ticker: 0, book: 0, tape: 0, mhd: 0 };
+
+  function esc(value) {
+    return String(value == null ? "" : value).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  /* ---------------- HTTP (with AbortController & timeout) ---------------- */
   function http(path, options) {
     var opts = options || {};
     var headers = { "Content-Type": "application/json" };
     if (token) headers.Authorization = "Bearer " + token;
+    var signal = opts.signal;
+    if (opts.channel && typeof AbortController !== "undefined") {
+      if (controllers[opts.channel]) {
+        try { controllers[opts.channel].abort(); } catch (e) {}
+      }
+      var ctrl = new AbortController();
+      controllers[opts.channel] = ctrl;
+      signal = ctrl.signal;
+    }
     return fetch(API + path, {
       method: opts.method || "GET",
       headers: headers,
-      body: opts.body ? JSON.stringify(opts.body) : undefined
+      body: opts.body ? JSON.stringify(opts.body) : undefined,
+      signal: signal
     }).then(function (res) {
       if (res.status === 401) {
         token = "";
         localStorage.removeItem(TOKEN_KEY);
-        throw { code: "UNAUTHORIZED" };
+        throw { code: "UNAUTHORIZED", status: 401 };
       }
-      return res.json().then(function (data) {
-        if (!res.ok) throw { code: (data && data.code) || "HTTP_" + res.status, message: (data && data.message) || "请求失败" };
+      if (res.status === 204) return null;
+      return res.text().then(function (txt) {
+        var data = null;
+        try { data = txt ? JSON.parse(txt) : null; } catch (e) { data = null; }
+        if (!res.ok) {
+          throw {
+            code: (data && data.code) || "HTTP_" + res.status,
+            status: res.status,
+            message: (data && data.message) || "请求失败"
+          };
+        }
         return data;
       });
     });
@@ -113,10 +136,7 @@
       : "登录后可绑定自己的交易所账户";
     document.getElementById("cqlConfirmWrap").style.display = reg ? "" : "none";
     document.getElementById("cqlSubmit").textContent = reg ? "注册并进入" : "登录";
-    document.getElementById("cqlPass").setAttribute(
-      "autocomplete",
-      reg ? "new-password" : "current-password"
-    );
+    document.getElementById("cqlPass").setAttribute("autocomplete", reg ? "new-password" : "current-password");
     document.getElementById("cqlErr").textContent = "";
   }
 
@@ -129,13 +149,9 @@
     setTimeout(function () {
       var f = document.getElementById("cqlUser");
       if (f) f.focus();
-    }, 120);
+    }, 90);
   }
-
-  function showLogin(message) {
-    openAuth(message, "login");
-  }
-
+  function showLogin(message) { openAuth(message, "login"); }
   function hideLogin() {
     var box = document.getElementById("cqLogin");
     if (box) box.classList.remove("is-open");
@@ -167,9 +183,7 @@
         applyAuthUI();
         refreshAccount();
         refreshFactors().catch(function () {});
-        CQ.toast(
-          authMode === "register" ? "注册成功 · 已登录" : "已登录 · " + account.username
-        );
+        CQ.toast(authMode === "register" ? "注册成功 · 已登录" : "已登录 · " + account.username);
       })
       .catch(function (e) {
         err.textContent = e && e.message ? e.message : "操作失败，请稍后重试";
@@ -219,10 +233,7 @@
     if (st) st.textContent = account.connected ? "已连接" : token ? "未绑定密钥" : "未登录";
     var bal = document.getElementById("acctBalance");
     if (bal) {
-      bal.textContent =
-        account.connected && account.balance != null
-          ? CQ.fmt(account.balance, 2) + " USDT"
-          : "—";
+      bal.textContent = account.connected && account.balance != null ? CQ.fmt(account.balance, 2) + " USDT" : "—";
     }
     var dc = document.getElementById("acctDisconnect");
     if (dc) dc.disabled = !account.connected;
@@ -236,8 +247,8 @@
         list.forEach(function (p) {
           var up = Number(p.upl) >= 0;
           html += '<div class="acct-position">' +
-            "<span>" + p.inst_id + "</span>" +
-            '<span class="' + (p.pos_side === "long" ? "up" : "down") + '">' + p.pos_side + "</span>" +
+            "<span>" + esc(p.inst_id) + "</span>" +
+            '<span class="' + (p.pos_side === "long" ? "up" : "down") + '">' + esc(p.pos_side) + "</span>" +
             "<span>" + Number(p.size).toFixed(2) + " 张</span>" +
             "<span>" + Number(p.avg_price).toFixed(2) + "</span>" +
             '<span class="' + (up ? "up" : "down") + '">' + Number(p.upl).toFixed(2) + " USDT</span>" +
@@ -270,7 +281,7 @@
           var sub = document.querySelector(".nav-panel .nav-sub");
           if (sub) {
             sub.innerHTML =
-              "<span>OKX 模拟盘</span><b class=\"num\">可用 " +
+              '<span>OKX 模拟盘</span><b class="num">可用 ' +
               (a.available_usdt != null ? CQ.fmt(a.available_usdt, 2) : "—") +
               " USDT</b>";
           }
@@ -280,7 +291,7 @@
               '<div><span class="micro">持仓</span><b class="num">' +
               (a.positions ? a.positions.length : 0) +
               '</b></div><div><span class="micro">账户</span><b>' +
-              account.username +
+              esc(account.username) +
               '</b></div><div><span class="micro">模式</span><b class="num">DEMO</b></div>';
           }
         }
@@ -296,6 +307,7 @@
       openAuth();
       return;
     }
+    if (CQ.closeOverlays) CQ.closeOverlays();
     updateAccountDrawer();
     var d = document.getElementById("accountDrawer");
     if (!d) return;
@@ -303,7 +315,6 @@
     document.getElementById("scrim").classList.add("is-open");
     refreshAccount();
   }
-
   function closeAccountDrawer() {
     var d = document.getElementById("accountDrawer");
     if (d) d.classList.remove("is-open");
@@ -311,7 +322,10 @@
     if (scrim) scrim.classList.remove("is-open");
   }
 
+  var accountBound = false;
   function bindAccount() {
+    if (accountBound) return;
+    accountBound = true;
     if (location.protocol !== "http:") {
       var warn = document.getElementById("acctWarn");
       if (warn) warn.style.display = "none";
@@ -417,10 +431,7 @@
     if (price >= 0.01) return 5;
     return 7;
   }
-
-  function keyOf(instId) {
-    return String(instId || "").split("-")[0];
-  }
+  function keyOf(instId) { return String(instId || "").split("-")[0]; }
 
   function registerInstrument(instId, price) {
     var key = keyOf(instId);
@@ -458,42 +469,41 @@
       var key = keyOf(instId);
       html +=
         '<button class="sym-option' + (key === ui.symbol ? " is-active" : "") + '" type="button" data-symbol="' +
-        key + '" role="menuitem"><span><i class="sym-bullet">' + key.charAt(0) + "</i>" + key +
-        '/USDT</span><b class="num" data-menu-price="' + key + '">—</b></button>';
+        esc(key) + '" role="menuitem"><span><i class="sym-bullet">' + esc(key.charAt(0)) + "</i>" + esc(key) +
+        '/USDT</span><b class="num" data-menu-price="' + esc(key) + '">—</b></button>';
     });
     menu.innerHTML = html;
   }
 
-  /* ---------------- 市场构建 ---------------- */
+  /* ---------------- 市场构建 (O(N) 滑动均线) ---------------- */
   function buildMarket(rows) {
-    var candles = [];
-    var volumes = [];
-    var closes = [];
-    rows.forEach(function (r) {
+    var n = rows.length;
+    var candles = new Array(n);
+    var volumes = new Array(n);
+    var closes = new Array(n);
+    for (var i = 0; i < n; i++) {
+      var r = rows[i];
       var time = Math.floor(r.ts_ms / 1000);
-      candles.push({ time: time, open: r.open, high: r.high, low: r.low, close: r.close });
-      volumes.push({
-        time: time,
-        value: r.vol || 0,
-        color: r.close >= r.open ? "rgba(16,185,129,0.25)" : "rgba(244,63,94,0.22)"
-      });
-      closes.push(r.close);
-    });
+      candles[i] = { time: time, open: r.open, high: r.high, low: r.low, close: r.close };
+      volumes[i] = { time: time, value: r.vol || 0, color: "" };
+      closes[i] = r.close;
+    }
     var ma = { 7: [], 25: [], 99: [] };
     [7, 25, 99].forEach(function (p) {
-      for (var i = p - 1; i < candles.length; i++) {
-        var sum = 0;
-        for (var j = i - p + 1; j <= i; j++) sum += closes[j];
-        ma[p].push({ time: candles[i].time, value: sum / p });
+      var rolling = 0;
+      for (var k = 0; k < n; k++) {
+        rolling += closes[k];
+        if (k >= p) rolling -= closes[k - p];
+        if (k >= p - 1) ma[p].push({ time: candles[k].time, value: rolling / p });
       }
     });
     var win = candles.slice(-24);
     var high = -Infinity;
     var low = Infinity;
-    win.forEach(function (c) {
-      if (c.high > high) high = c.high;
-      if (c.low < low) low = c.low;
-    });
+    for (var w = 0; w < win.length; w++) {
+      if (win[w].high > high) high = win[w].high;
+      if (win[w].low < low) low = win[w].low;
+    }
     return {
       candles: candles,
       volumes: volumes,
@@ -501,24 +511,29 @@
       ma: ma,
       markers: [],
       stats: { high: high, low: low },
-      last: candles[candles.length - 1]
+      last: candles[n - 1]
     };
   }
 
-  /* ---------------- 各面板刷新 ---------------- */
+  /* ---------------- 各面板刷新 (带竞态防抖 + DOM 池复用) ---------------- */
   function refreshMhdMarkers() {
     if (!showMhdMarkers || ui.tf !== "1H" || !CQ.setTradeMarkers) {
       if (CQ.clearTradeMarkers) CQ.clearTradeMarkers();
       return Promise.resolve();
     }
+    var seq = ++seqMap.mhd;
     var inst = (CQ.SYMBOLS[ui.symbol] || {}).inst || ui.symbol + "-USDT-SWAP";
-    return http("/mhd/trades?timeframe=1H&mode=mhd").then(function (data) {
+    return http("/mhd/trades?timeframe=1H&mode=mhd", { channel: "mhd" }).then(function (data) {
+      if (seq !== seqMap.mhd) return;
       var trades = (data && data.trades) || [];
       var times = {};
       (CQ.state.market && CQ.state.market.candles ? CQ.state.market.candles : []).forEach(function (c) {
         times[c.time] = true;
       });
       var markers = [];
+      var isDark = document.documentElement.getAttribute("data-theme") !== "ice";
+      var cUp = isDark ? "#00f5a0" : "#059669";
+      var cDown = isDark ? "#ff4d5e" : "#e11d48";
       trades.forEach(function (t) {
         if (t.inst_id !== inst) return;
         var entryTime = Math.floor(Number(t.entry_ts_ms) / 1000);
@@ -528,7 +543,7 @@
           markers.push({
             time: entryTime,
             position: long ? "belowBar" : "aboveBar",
-            color: long ? "#059669" : "#E11D48",
+            color: long ? cUp : cDown,
             shape: "circle",
             text: long ? "开多" : "开空"
           });
@@ -537,7 +552,7 @@
           markers.push({
             time: exitTime,
             position: long ? "aboveBar" : "belowBar",
-            color: Number(t.return_pct) >= 0 ? "#059669" : "#E11D48",
+            color: Number(t.return_pct) >= 0 ? cUp : cDown,
             shape: "circle",
             text: (Number(t.return_pct) >= 0 ? "+" : "") + Number(t.return_pct).toFixed(2) + "%"
           });
@@ -546,39 +561,50 @@
       markers.sort(function (a, b) { return a.time - b.time; });
       CQ.setTradeMarkers(markers);
     }).catch(function () {
-      if (CQ.clearTradeMarkers) CQ.clearTradeMarkers();
+      if (seq === seqMap.mhd && CQ.clearTradeMarkers) CQ.clearTradeMarkers();
     });
   }
 
   function refreshCandles() {
+    var seq = ++seqMap.candles;
+    var stage = document.querySelector(".chart-stage");
+    if (stage) stage.classList.add("is-loading");
     var inst = (CQ.SYMBOLS[ui.symbol] || {}).inst || ui.symbol + "-USDT-SWAP";
-    return http("/market/candles?inst_id=" + encodeURIComponent(inst) + "&bar=" + ui.tf + "&limit=280")
+    return http("/market/candles?inst_id=" + encodeURIComponent(inst) + "&bar=" + ui.tf + "&limit=280", { channel: "candles" })
       .then(function (data) {
-        if (!data.candles || data.candles.length < 20) {
+        if (seq !== seqMap.candles) return null;
+        if (!data || !data.candles || data.candles.length < 20) {
           CQ.toast(keyOf(inst) + " 暂无采集数据，等引擎下一轮采集", true);
           return null;
         }
         var marketObj = buildMarket(data.candles);
+        if (marketObj.last && CQ.state.prices[ui.symbol] == null) {
+          registerInstrument(inst, marketObj.last.close);
+        }
         CQ.state.symbol = ui.symbol;
         CQ.state.tf = ui.tf;
         CQ.applyMarket(marketObj);
         refreshMhdMarkers().catch(function () {});
-        if (CQ.state.priceLine && CQ.state.candleSeries) {
-          CQ.state.candleSeries.removePriceLine(CQ.state.priceLine);
-          CQ.state.priceLine = null;
+        if (CQ.state.prices[ui.symbol] == null) {
+          CQ.updateQuote(marketObj.last.close, 0);
         }
-        CQ.updateQuote(marketObj.last.close, 0);
         CQ.updateSymbolUI();
         CQ.updateTfUI();
         return data;
+      })
+      .finally(function () {
+        if (seq === seqMap.candles && stage) stage.classList.remove("is-loading");
       });
   }
 
   function refreshTicker() {
+    var seq = ++seqMap.ticker;
     var inst = (CQ.SYMBOLS[ui.symbol] || {}).inst || ui.symbol + "-USDT-SWAP";
-    return http("/market/ticker?inst_id=" + encodeURIComponent(inst)).then(function (t) {
+    return http("/market/ticker?inst_id=" + encodeURIComponent(inst), { channel: "ticker" }).then(function (t) {
+      if (seq !== seqMap.ticker || !t) return;
       var s = CQ.SYMBOLS[ui.symbol];
       if (!s) return;
+      if (t.last) s.dec = decFor(t.last);
       if (t.open24h) CQ.state.dayOpen = t.open24h;
       s.vol24 = t.vol24h ? (t.vol24h / 1e6).toFixed(2) + "M" : s.vol24;
       if (t.funding_rate != null) {
@@ -590,7 +616,6 @@
     });
   }
 
-  // 顶栏三格：没有采集数据的标的显示「未采集」，绝不残留演示价
   function refreshTopTickers() {
     var keys = ["BTC", "ETH", "SOL"];
     return Promise.all(
@@ -608,6 +633,7 @@
         }
         return http("/market/ticker?inst_id=" + encodeURIComponent(s.inst))
           .then(function (t) {
+            if (!t) return;
             s.base = t.last;
             s.dec = decFor(t.last);
             CQ.state.prices[key] = t.last;
@@ -622,65 +648,40 @@
   }
 
   function refreshBook() {
+    var seq = ++seqMap.book;
     var inst = (CQ.SYMBOLS[ui.symbol] || {}).inst || ui.symbol + "-USDT-SWAP";
-    return http("/market/depth?inst_id=" + encodeURIComponent(inst) + "&sz=20").then(function (book) {
-      var box = CQ.el("obBook");
-      if (!box || !book.asks.length) return;
-      var s = CQ.SYMBOLS[ui.symbol] || { dec: 2, sizeDec: 3 };
-      var h = box.clientHeight || 240;
-      var count = Math.max(4, Math.min(14, Math.round((h - 37) / 2 / 20)));
-      var asks = book.asks.slice(0, count).map(function (r) { return { price: r[0], size: r[1] }; });
-      var bids = book.bids.slice(0, count).map(function (r) { return { price: r[0], size: r[1] }; });
-      var ca = 0;
-      var cb = 0;
-      var askRows = asks.map(function (l) { ca += l.size; return { price: l.price, size: l.size, cum: ca }; });
-      var bidRows = bids.map(function (l) { cb += l.size; return { price: l.price, size: l.size, cum: cb }; });
-      var total = ca + cb || 1;
-      function row(l) {
-        return '<div class="ob-row"><span class="ob-depth" style="--depth:' + ((l.cum / total) * 100).toFixed(2) +
-          '"></span><span class="ob-price">' + CQ.fmt(l.price, s.dec) + "</span>" +
-          '<span class="ob-size">' + CQ.fmt(l.size, s.sizeDec) + "</span>" +
-          '<span class="ob-cum">' + CQ.fmt(l.cum, s.sizeDec) + "</span></div>";
-      }
-      var askHtml = "";
-      for (var a = askRows.length - 1; a >= 0; a--) askHtml += row(askRows[a]);
-      var bidHtml = "";
-      for (var b = 0; b < bidRows.length; b++) bidHtml += row(bidRows[b]);
-      CQ.el("obAsks").innerHTML = askHtml;
-      CQ.el("obBids").innerHTML = bidHtml;
-      var mid = (askRows[0].price + bidRows[0].price) / 2;
-      CQ.el("obMid").textContent = CQ.fmt(mid, s.dec);
-      var spread = askRows[0].price - bidRows[0].price;
-      CQ.el("obSpread").textContent = CQ.fmt(spread, s.dec) + " · " + ((spread / mid) * 100).toFixed(4) + "%";
-      CQ.el("obRatio").textContent = (cb / ca).toFixed(2);
-      CQ.el("obDepth").textContent = CQ.fmt(total, 1) + " " + (s.key || "");
+    return http("/market/depth?inst_id=" + encodeURIComponent(inst) + "&sz=20", { channel: "book" }).then(function (book) {
+      if (seq !== seqMap.book || !book || !book.asks || !book.asks.length || !book.bids || !book.bids.length) return;
+      var s = CQ.SYMBOLS[ui.symbol] || { dec: 2, sizeDec: 3, key: ui.symbol };
+      var asks = book.asks.map(function (r) { return { price: Number(r[0]), size: Number(r[1]) }; });
+      var bids = book.bids.map(function (r) { return { price: Number(r[0]), size: Number(r[1]) }; });
+      CQ.renderBookData(asks, bids, { symbol: s });
     });
   }
 
+  var lastTradeTs = 0;
   function refreshTape() {
+    var seq = ++seqMap.tape;
     var inst = (CQ.SYMBOLS[ui.symbol] || {}).inst || ui.symbol + "-USDT-SWAP";
-    return http("/market/trades?inst_id=" + encodeURIComponent(inst) + "&limit=30").then(function (data) {
-      var list = CQ.el("tapeList");
-      if (!list || !data.trades.length) return;
+    return http("/market/trades?inst_id=" + encodeURIComponent(inst) + "&limit=30", { channel: "tape" }).then(function (data) {
+      if (seq !== seqMap.tape || !data || !data.trades || !data.trades.length) return;
       var s = CQ.SYMBOLS[ui.symbol] || { dec: 2, sizeDec: 3 };
-      var html = "";
-      data.trades.slice(0, 14).forEach(function (t) {
-        var side = t.side === "sell" ? "sell" : "buy";
-        var time = CQ.bjTime(new Date(t.ts_ms));
-        html +=
-          '<div class="tape-row ' + side + '">' +
-          '<span class="tape-time">' + time + "</span>" +
-          '<span class="tape-price">' + CQ.fmt(t.price, s.dec) + "</span>" +
-          '<span class="tape-size">' + CQ.fmt(t.size, s.sizeDec) + "</span>" +
-          '<span class="tape-side">' + (side === "buy" ? "BUY" : "SELL") + "</span></div>";
+      var newestTs = Number(data.trades[0].ts_ms) || 0;
+      var fresh = newestTs > lastTradeTs && lastTradeTs > 0;
+      lastTradeTs = newestTs;
+      var mapped = data.trades.map(function (t) {
+        return {
+          side: t.side === "sell" ? "sell" : "buy",
+          price: Number(t.price),
+          size: Number(t.size),
+          ts_ms: Number(t.ts_ms)
+        };
       });
-      list.innerHTML = html;
+      CQ.renderTapeData(mapped, { symbol: s, fresh: fresh });
     });
   }
 
-  function factorIsSelected(id) {
-    return !!factorSelection[id];
-  }
+  function factorIsSelected(id) { return !!factorSelection[id]; }
 
   function renderFactorCards() {
     var list = CQ.el("agentList");
@@ -698,25 +699,18 @@
       var dd = p.min_d != null ? Number(p.min_d).toFixed(2) : "—";
       var tf = p.timeframe || "1H";
       html +=
-        '<article class="agent' + (selected ? " is-selected" : "") + '" data-factor-id="' + f.strategy_id + '">' +
-        '<div class="agent-top"><i class="breath-dot"></i>' +
-        '<span class="agent-name">' + f.name + "</span>" +
+        '<article class="agent' + (selected ? " is-selected" : "") + '" data-factor-id="' + esc(f.strategy_id) + '">' +
+        '<div class="agent-top"><i class="breath-dot' + (selected ? "" : " is-idle") + '"></i>' +
+        '<span class="agent-name">' + esc(f.name) + "</span>" +
         '<span class="agent-state">' + (selected ? "已选" : "未选") + "</span></div>" +
-        '<div class="agent-mid"><span class="agent-pair">' + f.strategy_id + '</span>' +
+        '<div class="agent-mid"><span class="agent-pair">' + esc(f.strategy_id) + "</span>" +
         '<span class="dir ' + (selected ? "dir-long" : "dir-flat") + '">' + (selected ? "RUN" : "IDLE") + "</span></div>" +
-        '<div class="agent-metrics"><span><em>TF</em><b class="num">' + tf + "</b></span>" +
-        '<span><em>POS</em><b class="num">' + pct + "</b></span>" +
-        '<span><em>LEV</em><b class="num">' + lev + "</b></span>" +
-        '<span><em>D</em><b class="num">' + dd + "</b></span></div></article>";
+        '<div class="agent-metrics"><span><em>TF</em><b class="num">' + esc(tf) + "</b></span>" +
+        '<span><em>POS</em><b class="num">' + esc(pct) + "</b></span>" +
+        '<span><em>LEV</em><b class="num">' + esc(lev) + "</b></span>" +
+        '<span><em>D</em><b class="num">' + esc(dd) + "</b></span></div></article>";
     });
     list.innerHTML = html;
-    Array.prototype.forEach.call(list.querySelectorAll("[data-factor-id]"), function (card) {
-      card.addEventListener("click", function () {
-        var id = card.getAttribute("data-factor-id");
-        factorSelection[id] = !factorSelection[id];
-        renderFactorCards();
-      });
-    });
     var count = Object.keys(factorSelection).filter(function (k) { return factorSelection[k]; }).length;
     var cnt = CQ.el("activeAgentCount");
     if (cnt) cnt.textContent = count;
@@ -727,7 +721,6 @@
   function refreshFactors() {
     var list = CQ.el("agentList");
     return http("/strategies").then(function (rows) {
-      // 因子矩阵只显示带 formula 的因子模块；普通策略仍在策略面板。
       factorItems = (rows || []).filter(function (item) { return !!item.formula; });
       factorSelection = {};
       factorItems.forEach(function (item) {
@@ -741,14 +734,8 @@
 
   function applyFactorSelection() {
     var active = Object.keys(factorSelection).filter(function (key) { return factorSelection[key]; });
-    if (!token) {
-      openAuth();
-      return;
-    }
-    if (!active.length) {
-      CQ.toast("请至少选择一个因子", true);
-      return;
-    }
+    if (!token) { openAuth(); return; }
+    if (!active.length) { CQ.toast("请至少选择一个因子", true); return; }
     http("/strategies/active", {
       method: "PUT",
       body: { active: active, reason: "人工确认因子组合" }
@@ -764,10 +751,10 @@
     return http("/signals/pending").then(function (rows) {
       var chip = CQ.el("pendingCount");
       var card = document.querySelector(".signal-panel");
-      liveSignal = rows.length ? rows[0] : null;
+      liveSignal = rows && rows.length ? rows[0] : null;
       if (chip) {
-        chip.textContent = rows.length ? rows.length + " 待确认" : "无待确认";
-        chip.className = "chip num " + (rows.length ? "chip-warn" : "chip-up");
+        chip.textContent = rows && rows.length ? rows.length + " 待确认" : "无待确认";
+        chip.className = "chip num " + (rows && rows.length ? "chip-warn" : "chip-up");
       }
       if (!card) return;
       if (!liveSignal) {
@@ -785,41 +772,42 @@
       var at = new Date(liveSignal.created_ts_ms);
       var title = card.querySelector(".signal-title");
       if (title) {
-        title.innerHTML = '<span class="signal-time num">' + CQ.bjTime(at).slice(0, 5) + "</span><span>" +
-          liveSignal.strategy_name + " · " + key + "/USDT · " + ui.tf + '</span><span class="dir ' +
-          dirCls + '">' + liveSignal.side.toUpperCase() + "</span>";
+        title.innerHTML = '<span class="signal-time num">' + esc(CQ.bjTime(at).slice(0, 5)) + "</span><span>" +
+          esc(liveSignal.strategy_name) + " · " + esc(key) + "/USDT · " + esc(ui.tf) + '</span><span class="dir ' +
+          dirCls + '">' + esc(String(liveSignal.side || "").toUpperCase()) + "</span>";
       }
       var sub = card.querySelector(".signal-sub");
-      if (sub) sub.textContent = liveSignal.reason;
+      if (sub) sub.textContent = liveSignal.reason || "";
       var met = card.querySelector(".signal-metrics");
       if (met) {
-        met.innerHTML = '<span><em>ENTRY</em><b class="num">' + CQ.fmt(liveSignal.price, 2) + "</b></span>" +
-          '<span><em>SL</em><b class="num down">' + (liveSignal.stop_loss ? CQ.fmt(liveSignal.stop_loss, 2) : "—") + "</b></span>" +
-          '<span><em>TP</em><b class="num up">' + (tp ? CQ.fmt(tp, 2) : "—") + "</b></span>" +
+        var dec = decFor(liveSignal.price || 100);
+        met.innerHTML = '<span><em>ENTRY</em><b class="num">' + CQ.fmt(liveSignal.price, dec) + "</b></span>" +
+          '<span><em>SL</em><b class="num down">' + (liveSignal.stop_loss ? CQ.fmt(liveSignal.stop_loss, dec) : "—") + "</b></span>" +
+          '<span><em>TP</em><b class="num up">' + (tp ? CQ.fmt(tp, dec) : "—") + "</b></span>" +
           '<span><em>TOKEN</em><b class="num">' + (liveSignal.confirmation_token ? "已签发" : "—") + "</b></span>";
       }
     });
   }
 
-  function setEngineState(online) {
+  function setEngineState(online, labelOverride) {
     var node = document.getElementById("engineState");
     if (!node) return;
     node.innerHTML =
       '<i class="breath-dot xs' + (online ? "" : " is-idle") + '"></i>' +
-      (online ? "引擎在线" : "引擎离线");
+      esc(labelOverride || (online ? "引擎在线" : "引擎离线"));
   }
 
   function refreshOverview() {
     return http("/overview").then(function (o) {
+      if (!o) return;
       setEngineState(true);
-      if (account.connected) return; // 已绑定交易所时，净值面板由 refreshAccount 驱动
-      // 未接私有 API 时没有真实净值：把「账户净值」面板改造成引擎运行状态
+      if (account.connected) return;
       var navValue = CQ.el("navValue");
       if (navValue) navValue.textContent = "—";
       var chip = CQ.el("navChange");
       if (chip) {
         chip.textContent = "模拟盘未连接";
-        chip.className = "chip num";
+        chip.className = "chip num chip-flat";
       }
       var spark = CQ.el("navSpark");
       if (spark && !spark.dataset.cleared) {
@@ -830,18 +818,17 @@
       if (sub && o.last_candle_ts_ms) {
         var age = Math.max(0, Math.round((Date.now() - o.last_candle_ts_ms) / 60000));
         sub.innerHTML =
-          "<span>引擎</span><b class=\"num\">" + o.instruments + ' 合约</b>' +
+          '<span>引擎</span><b class="num">' + Number(o.instruments || 0) + ' 合约</b>' +
           '<span class="dot-sep"></span><span>最新 K 线</span><b class="num">' + age + " 分钟前</b>";
       }
       var foot = document.querySelector(".nav-panel .nav-foot");
       if (foot) {
         foot.innerHTML =
-          '<div><span class="micro">信号总数</span><b class="num">' + (o.signals || 0) + "</b></div>" +
-          '<div><span class="micro">待确认</span><b class="num">' + (o.pending_signals || 0) + "</b></div>" +
-          '<div><span class="micro">持仓</span><b class="num">' + (o.positions || 0) + "</b></div>";
+          '<div><span class="micro">信号总数</span><b class="num">' + Number(o.signals || 0) + "</b></div>" +
+          '<div><span class="micro">待确认</span><b class="num">' + Number(o.pending_signals || 0) + "</b></div>" +
+          '<div><span class="micro">持仓</span><b class="num">' + Number(o.positions || 0) + "</b></div>";
       }
 
-      // 组合敞口：没有持仓时不得显示演示出来的多空比例
       var exp = document.querySelector(".exposure-body");
       if (exp) {
         var holder = exp.closest("section");
@@ -879,10 +866,7 @@
       var fresh = confirmBtn.cloneNode(true);
       confirmBtn.parentNode.replaceChild(fresh, confirmBtn);
       fresh.addEventListener("click", function () {
-        if (!liveSignal) {
-          CQ.toast("当前没有可确认的信号", true);
-          return;
-        }
+        if (!liveSignal) { CQ.toast("当前没有可确认的信号", true); return; }
         fresh.disabled = true;
         http("/signals/" + encodeURIComponent(liveSignal.signal_id) + "/confirm", {
           method: "POST",
@@ -890,11 +874,8 @@
         })
           .then(function (r) { CQ.toast(r.message || ("信号状态：" + (r.status || "OK"))); })
           .catch(function (e) {
-            if (e.code === "UNAUTHORIZED") {
-              showLogin("下单需要登录，请先登录或注册");
-            } else {
-              CQ.toast("下单失败：" + (e.message || e.code || "未知错误"), true);
-            }
+            if (e.code === "UNAUTHORIZED") showLogin("下单需要登录，请先登录或注册");
+            else CQ.toast("下单失败：" + (e.message || e.code || "未知错误"), true);
           })
           .then(function () { fresh.disabled = false; refreshSignals(); });
       });
@@ -903,21 +884,15 @@
       var freshR = rejectBtn.cloneNode(true);
       rejectBtn.parentNode.replaceChild(freshR, rejectBtn);
       freshR.addEventListener("click", function () {
-        if (!liveSignal) {
-          CQ.toast("当前没有可拒绝的信号", true);
-          return;
-        }
+        if (!liveSignal) { CQ.toast("当前没有可拒绝的信号", true); return; }
         http("/signals/" + encodeURIComponent(liveSignal.signal_id) + "/reject", {
           method: "POST",
           body: { reason: "控制台人工驳回" }
         })
           .then(function () { CQ.toast("已拒绝该信号"); refreshSignals(); })
           .catch(function (e) {
-            if (e.code === "UNAUTHORIZED") {
-              showLogin("该操作需要登录，请先登录或注册");
-            } else {
-              CQ.toast("拒绝失败：" + (e.message || e.code || "未知错误"), true);
-            }
+            if (e.code === "UNAUTHORIZED") showLogin("该操作需要登录，请先登录或注册");
+            else CQ.toast("拒绝失败：" + (e.message || e.code || "未知错误"), true);
           });
       });
     }
@@ -925,20 +900,25 @@
 
   /* ---------------- 启动遮罩 ---------------- */
   function dismissBoot() {
-    var el = document.getElementById("cqBoot");
-    if (!el || el.classList.contains("is-done")) return;
-    el.classList.add("is-done");
+    var bootEl = document.getElementById("cqBoot");
+    if (!bootEl || bootEl.classList.contains("is-done")) return;
+    bootEl.classList.add("is-done");
     setTimeout(function () {
-      if (el.parentNode) el.parentNode.removeChild(el);
-    }, 460);
+      if (bootEl.parentNode) bootEl.parentNode.removeChild(bootEl);
+    }, 400);
   }
 
-  /* ---------------- 事件 ---------------- */
+  /* ---------------- 单一导航事件绑定（无重复请求） ---------------- */
+  var navBound = false;
   function bindNav() {
+    if (navBound) return;
+    navBound = true;
     document.addEventListener("cq:symbolchange", function (e) {
       var key = e.detail && e.detail.symbol;
       if (!key || key === ui.symbol) return;
       ui.symbol = key;
+      lastTradeTs = 0;
+      if (!CQ.isLive) return;
       refreshCandles().catch(function () {});
       refreshTicker().catch(function () {});
       refreshBook().catch(function () {});
@@ -948,71 +928,73 @@
       var tf = e.detail && e.detail.tf;
       if (!tf || tf === ui.tf) return;
       ui.tf = tf;
+      if (!CQ.isLive) return;
       refreshCandles().catch(function () {});
     });
-    document.addEventListener("click", function (e) {
-      var opt = e.target.closest && e.target.closest("#symMenu .sym-option");
-      if (!opt) return;
-      var key = opt.getAttribute("data-symbol");
-      if (!key || key === ui.symbol) return;
-      ui.symbol = key;
-      CQ.setSymbol(key);
-      setTimeout(function () {
-        refreshCandles().catch(function () {});
-        refreshTicker().catch(function () {});
-      }, 30);
-    });
-    document.addEventListener("click", function (e) {
-      var tfBtn = e.target.closest && e.target.closest("#tfSeg button");
-      if (!tfBtn) return;
-      var tf = tfBtn.getAttribute("data-tf");
-      if (!tf || tf === ui.tf) return;
-      ui.tf = tf;
-      setTimeout(function () { refreshCandles().catch(function () {}).then(function () { refreshTicker().catch(function () {}); }); }, 30);
-    });
+
+    // 因子矩阵事件委托，避免每次重绘重新绑定监听
+    var listEl = CQ.el("agentList");
+    if (listEl) {
+      listEl.addEventListener("click", function (event) {
+        var card = event.target.closest && event.target.closest("[data-factor-id]");
+        if (!card) return;
+        var id = card.getAttribute("data-factor-id");
+        factorSelection[id] = !factorSelection[id];
+        renderFactorCards();
+      });
+    }
   }
 
-  /* ---------------- 启动 ---------------- */
+  /* ---------------- 实时轮询 ---------------- */
   function loop(fn, ms) {
     timers.push(setInterval(function () {
-      if (document.hidden) return;
+      if (document.hidden || !CQ.isLive) return;
       fn().catch(function () {});
     }, ms));
   }
 
-  function start() {
+  function startOfflinePreview() {
     if (started) return;
     started = true;
+    CQ.isLive = false;
+    bindNav();
+    bindAccount();
+    setEngineState(false, "离线预览模式");
+    var conn = document.querySelector(".conn-pill");
+    if (conn) {
+      conn.classList.add("is-demo");
+      conn.innerHTML = '<i class="breath-dot xs is-idle"></i><span>DEMO</span>';
+      conn.title = "未检测到后端 /api/v1，当前为交互预览模式";
+    }
+    CQ.startDemoLoop();
+    requestAnimationFrame(dismissBoot);
+    CQ.toast("未检测到后端 API，已切入离线交互预览模式", true);
+  }
+
+  function startLive() {
+    if (started) return;
+    started = true;
+    CQ.stopDemoLoop();
     CQ.isLive = true;
     bindNav();
     bindAccount();
 
-    // 立刻抹掉演示内容：策略卡 / 成交 / 盘口 / 信号卡
     var listEl = CQ.el("agentList");
-    if (listEl) listEl.innerHTML = '<div class="agent-loading">正在加载选币结果…</div>';
-    var tapeEl = CQ.el("tapeList");
-    if (tapeEl) tapeEl.innerHTML = "";
-    ["obAsks", "obBids"].forEach(function (id) {
-      var n = CQ.el(id);
-      if (n) n.innerHTML = "";
-    });
-    var obMidEl = CQ.el("obMid");
-    if (obMidEl) obMidEl.textContent = "—";
+    if (listEl) listEl.innerHTML = '<div class="agent-loading">正在加载因子矩阵…</div>';
     var sigTitle = document.querySelector(".signal-title");
     if (sigTitle) sigTitle.innerHTML = '<span class="signal-time num">--:--</span><span>正在加载信号…</span>';
-    var sigMet = document.querySelector(".signal-metrics");
-    if (sigMet) sigMet.innerHTML = "";
 
     refreshOverview().catch(function () { setEngineState(false); });
     refreshSignals().catch(function () {});
 
-    http("/market/universe").then(function (u) {
-      if (!u.instruments || !u.instruments.length) return;
-      u.instruments.forEach(function (inst) { registerInstrument(inst); });
-      rebuildSymMenu(u.instruments);
-      var has = u.instruments.some(function (i) { return keyOf(i) === ui.symbol; });
-      if (!has) ui.symbol = keyOf(u.instruments[0]);
-    })
+    http("/market/universe")
+      .then(function (u) {
+        if (!u || !u.instruments || !u.instruments.length) return;
+        u.instruments.forEach(function (inst) { registerInstrument(inst); });
+        rebuildSymMenu(u.instruments);
+        var has = u.instruments.some(function (i) { return keyOf(i) === ui.symbol; });
+        if (!has) ui.symbol = keyOf(u.instruments[0]);
+      })
       .catch(function () {})
       .then(function () {
         ["BTC", "ETH", "SOL"].forEach(function (k) {
@@ -1020,8 +1002,6 @@
           if (sym && !sym.inst) sym.inst = k + "-USDT-SWAP";
         });
         bindSignalActions();
-        // 首屏只等「数值 + 图表 + 卡片」，盘口/成交稍后补，避免被代理拖慢
-        // 第一轮全部走本地引擎库（毫秒级），先把画面填实
         return Promise.all([
           refreshFactors().catch(function () {}),
           refreshCandles().catch(function () {}),
@@ -1031,7 +1011,6 @@
       })
       .then(function () { requestAnimationFrame(dismissBoot); })
       .then(function () {
-        // 第二轮补 OKX 实时字段（走代理较慢，不阻塞首屏）
         return Promise.all([
           refreshTicker().catch(function () {}),
           refreshTopTickers().catch(function () {}),
@@ -1050,15 +1029,13 @@
     loop(refreshOverview, 30000);
     loop(refreshAccount, 60000);
 
-    // 兜底：接口全挂时也不要把用户永久挡在遮罩后
-    setTimeout(dismissBoot, 2500);
+    setTimeout(dismissBoot, 2200);
   }
 
-  /* ---------------- 对外入口 ---------------- */
   CQ.openAuth = openAuth;
   CQ.openAccount = openAccountDrawer;
 
-  /* ---------------- 入口 ---------------- */
+  /* ---------------- 入口探测 ---------------- */
   function boot() {
     token = localStorage.getItem(TOKEN_KEY) || "";
     var applyFactorsBtn = CQ.el("applyFactors");
@@ -1069,29 +1046,25 @@
         showMhdMarkers = !showMhdMarkers;
         markToggle.classList.toggle("is-on", showMhdMarkers);
         markToggle.setAttribute("aria-pressed", String(showMhdMarkers));
-        if (showMhdMarkers) refreshMhdMarkers().catch(function () {});
+        if (showMhdMarkers && CQ.isLive) refreshMhdMarkers().catch(function () {});
         else if (CQ.clearTradeMarkers) CQ.clearTradeMarkers();
       });
     }
-    var kicked = false;
-    function kick() {
-      if (kicked) return;
-      kicked = true;
-      start();
-      loadMe().then(refreshAccount);
-    }
-    // 后端只读接口已开放：默认直接进控制台，只有服务端真的返回 401 才弹登录
-    http("/overview")
-      .then(kick)
+
+    http("/health")
+      .then(function () {
+        startLive();
+        loadMe().then(refreshAccount);
+      })
       .catch(function (e) {
         if (e && e.code === "UNAUTHORIZED") {
+          startLive();
           showLogin("该服务要求登录后才能查看数据");
         } else {
-          kick();
+          // 静态预览或后端未启动：自动降级为丝滑离线交互预览，而非全屏横杠空窗
+          startOfflinePreview();
         }
       });
-    // 代理或后端慢时先放出界面，数据由各面板后续补
-    setTimeout(kick, 1200);
   }
 
   if (document.readyState === "loading") {
